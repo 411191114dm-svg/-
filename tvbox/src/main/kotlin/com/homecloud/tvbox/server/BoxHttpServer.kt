@@ -183,9 +183,14 @@ class BoxHttpServer(
                             val existingAfter = db.storedFiles().findByHash(saved.actualSha256)
                             if (existingAfter != null) {
                                 runCatching {
-                                    androidx.documentfile.provider.DocumentFile
-                                        .fromSingleUri(this@BoxHttpServer.context, Uri.parse(saved.documentUri))
-                                        ?.delete()
+                                    val u = Uri.parse(saved.documentUri)
+                                    if (u.scheme == "file") {
+                                        u.path?.let { File(it).delete() }
+                                    } else {
+                                        androidx.documentfile.provider.DocumentFile
+                                            .fromSingleUri(this@BoxHttpServer.context, u)
+                                            ?.delete()
+                                    }
                                 }
                                 prefs.incrementDuplicatesSkipped()
                                 call.respond(
