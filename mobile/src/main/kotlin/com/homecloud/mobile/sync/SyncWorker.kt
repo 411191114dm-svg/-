@@ -36,9 +36,10 @@ class SyncWorker(
             return Result.success()
         }
 
+        prefs.updateSyncStatus("Подключение к ТВ-боксу...")
         val api = BoxApiClient(applicationContext)
-        val health = api.health(cfg.host, cfg.port).getOrElse {
-            prefs.updateSyncStatus("ТВ-бокс недоступен в Wi-Fi")
+        val health = api.health(cfg.host, cfg.port).getOrElse { err ->
+            prefs.updateSyncStatus("ТВ-бокс недоступен (${cfg.host}:${cfg.port}): ${err.message ?: "нет связи"}")
             return Result.retry()
         }
 
@@ -53,100 +54,114 @@ class SyncWorker(
             return Result.success()
         }
 
+        prefs.updateSyncStatus("Сканирование папок...")
         val scanner = MediaScanner(applicationContext)
         val items = buildList {
             if (prefs.isCameraEnabled()) addAll(scanner.scanCameraMedia())
             addAll(scanner.scanCustomFolders(prefs.getCustomFolders()))
         }
 
-        val db = SyncedFileDb.get(applicationContext).syncedFiles()
-        val pending = mutableListOf<Pair<LocalMediaItem, String>>()
-
-        for (item in items) {
-            val already = db.findByUri(item.uri.toString())
-            if (already != null) continue
-
-            val hash = runCatching {
-                applicationContext.contentResolver.openInputStream(item.uri)?.use {
-                    HashUtils.sha256Stream(it)
-                }
-            }.getOrNull() ?: continue
-
-            pending += item to hash
+        if (items.isEmpty()) {
+            prefs.updateSyncStatus("В выбранных папках нет фото/видео")
+            return Result.success()
         }
 
-        if (pending.isEmpty()) {
-            prefs.updateSyncStatus("Все файлы уже на флешке")
+        val db = SyncedFileDb.get(applicationContext).syncedFiles()
+        val unsynced = items.filter { db.findByUri(it.uri.toString()) == null }
+
+        if (unsynced.isEmpty()) {
+            prefs.updateSyncStatus("Все файлы (${items.size}) уже на флешке")
             checkWeeklyReminder(prefs, db)
             return Result.success()
         }
 
-        val existingOnBox = pending.map { it.second }.chunked(300).flatMap { chunk ->
-            api.checkHashes(cfg, chunk).getOrDefault(emptySet())
-        }.toSet()
-
         var uploaded = 0
         var duplicates = 0
         var errors = 0
+        var processed = 0
+        val totalToProcess = unsynced.size
 
-        for ((item, hash) in pending) {
-            if (hash in existingOnBox) {
-                db.upsert(
-                    SyncedFileEntity(
-                        localUri = item.uri.toString(),
-                        sha256 = hash,
-                        sourceFolder = item.sourceFolder,
-                        fileName = item.fileName,
-                        sizeBytes = item.sizeBytes,
-                        dateTakenMs = item.dateTakenMs,
-                        cleanable = item.cleanable
-                    )
-                )
-                duplicates++
-                continue
-            }
-
-            val resp = api.uploadFile(
-                cfg = cfg,
-                fileUri = item.uri,
-                sourceFolder = item.sourceFolder,
-                fileName = item.fileName,
-                mimeType = item.mimeType,
-                dateTakenMs = item.dateTakenMs,
-                sha256 = hash
-            )
-
-            resp.fold(
-                onSuccess = { body ->
-                    if (body.ok) {
-                        db.upsert(
-                            SyncedFileEntity(
-                                localUri = item.uri.toString(),
-                                sha256 = hash,
-                                sourceFolder = item.sourceFolder,
-                                fileName = item.fileName,
-                                sizeBytes = item.sizeBytes,
-                                dateTakenMs = item.dateTakenMs,
-                                cleanable = item.cleanable
-                            )
-                        )
-                        if (body.duplicate) duplicates++ else uploaded++
-                    } else {
-                        errors++
-                        if (body.error.contains("заполнена", ignoreCase = true)) {
-                            prefs.updateSyncStatus("Стоп: флешка заполнена")
-                            notifyUser("HomeCloud", body.error)
-                            return Result.success()
-                        }
+        for (batch in unsynced.chunked(15)) {
+            val hashedBatch = mutableListOf<Pair<LocalMediaItem, String>>()
+            for (item in batch) {
+                processed++
+                prefs.updateSyncStatus("Выгрузка $processed/$totalToProcess: ${item.fileName}")
+                val hash = runCatching {
+                    applicationContext.contentResolver.openInputStream(item.uri)?.use {
+                        HashUtils.sha256Stream(it)
                     }
-                },
-                onFailure = {
+                }.getOrNull()
+                if (hash != null) {
+                    hashedBatch += item to hash
+                } else {
                     errors++
                 }
-            )
+            }
+
+            if (hashedBatch.isEmpty()) continue
+
+            val existingOnBox = api.checkHashes(cfg, hashedBatch.map { it.second })
+                .getOrDefault(emptySet())
+
+            for ((item, hash) in hashedBatch) {
+                if (hash in existingOnBox) {
+                    db.upsert(
+                        SyncedFileEntity(
+                            localUri = item.uri.toString(),
+                            sha256 = hash,
+                            sourceFolder = item.sourceFolder,
+                            fileName = item.fileName,
+                            sizeBytes = item.sizeBytes,
+                            dateTakenMs = item.dateTakenMs,
+                            cleanable = item.cleanable
+                        )
+                    )
+                    duplicates++
+                    continue
+                }
+
+                val resp = api.uploadFile(
+                    cfg = cfg,
+                    fileUri = item.uri,
+                    sourceFolder = item.sourceFolder,
+                    fileName = item.fileName,
+                    mimeType = item.mimeType,
+                    dateTakenMs = item.dateTakenMs,
+                    sha256 = hash
+                )
+
+                resp.fold(
+                    onSuccess = { body ->
+                        if (body.ok) {
+                            db.upsert(
+                                SyncedFileEntity(
+                                    localUri = item.uri.toString(),
+                                    sha256 = hash,
+                                    sourceFolder = item.sourceFolder,
+                                    fileName = item.fileName,
+                                    sizeBytes = item.sizeBytes,
+                                    dateTakenMs = item.dateTakenMs,
+                                    cleanable = item.cleanable
+                                )
+                            )
+                            if (body.duplicate) duplicates++ else uploaded++
+                        } else {
+                            errors++
+                            if (body.error.contains("заполнена", ignoreCase = true)) {
+                                prefs.updateSyncStatus("Стоп: флешка заполнена")
+                                notifyUser("HomeCloud", body.error)
+                                return Result.success()
+                            }
+                        }
+                    },
+                    onFailure = {
+                        errors++
+                    }
+                )
+            }
         }
 
-        val summary = "Загружено: $uploaded, дублей: $duplicates" +
+        val summary = "Готово! Загружено: $uploaded, дублей: $duplicates" +
             if (errors > 0) ", ошибок: $errors" else ""
         prefs.updateSyncStatus(summary)
         checkWeeklyReminder(prefs, db)

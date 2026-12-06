@@ -231,7 +231,11 @@ private fun HomeCloudMobileApp(
                     lastStatus = lastStatus,
                     totalSynced = totalSynced,
                     cleanableFiles = cleanableFiles,
-                    onSyncNow = { SyncWorker.runNow(context) },
+                    onSyncNow = {
+                        scope.launch { prefs.updateSyncStatus("Запуск синхронизации...") }
+                        SyncWorker.runNow(context)
+                        Toast.makeText(context, "Синхронизация запущена", Toast.LENGTH_SHORT).show()
+                    },
                     onOpenQr = { showQrScanner = true },
                     onDeleteClick = { showPinDeleteDialog = true }
                 )
