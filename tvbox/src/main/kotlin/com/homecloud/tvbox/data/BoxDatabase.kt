@@ -92,6 +92,9 @@ interface StoredFileDao {
     )
     suspend fun search(phone: String, query: String, limit: Int, offset: Int): List<StoredFileEntity>
 
+    @Query("SELECT DISTINCT phoneName FROM stored_files ORDER BY phoneName")
+    suspend fun getDistinctPhones(): List<String>
+
     @Query(
         """
         SELECT COUNT(*) FROM stored_files

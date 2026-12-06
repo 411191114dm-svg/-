@@ -3,19 +3,23 @@ package com.homecloud.mobile
 import android.Manifest
 import android.app.Activity
 import android.content.ContentValues
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.PowerManager
 import android.provider.MediaStore
+import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -31,6 +35,8 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.Folder
@@ -40,7 +46,10 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -69,6 +78,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.documentfile.provider.DocumentFile
+import androidx.lifecycle.lifecycleScope
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.homecloud.mobile.data.BoxConnectionConfig
@@ -77,10 +87,14 @@ import com.homecloud.mobile.data.MobilePrefs
 import com.homecloud.mobile.data.SyncedFileDb
 import com.homecloud.mobile.data.SyncedFileEntity
 import com.homecloud.mobile.net.BoxApiClient
+import com.homecloud.mobile.sync.MediaScanner
+import com.homecloud.mobile.sync.SyncEngine
+import com.homecloud.mobile.sync.SyncProgress
 import com.homecloud.mobile.sync.SyncWorker
 import com.homecloud.mobile.ui.QrScannerScreen
 import com.homecloud.shared.ApiHeaders
 import com.homecloud.shared.CloudFileDto
+import com.homecloud.shared.HealthResponse
 import com.homecloud.shared.PairingQrPayload
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -97,7 +111,11 @@ class MainActivity : ComponentActivity() {
         val db = SyncedFileDb.get(this)
         val api = BoxApiClient(this)
 
-        SyncWorker.scheduleDaily22(this)
+        lifecycleScope.launch {
+            if (prefs.isAutoSyncEnabled()) {
+                SyncWorker.scheduleDaily22(this@MainActivity)
+            }
+        }
 
         setContent {
             MaterialTheme {
@@ -124,30 +142,43 @@ private fun HomeCloudMobileApp(
     val lastStatus by prefs.lastSyncStatus.collectAsState(initial = "")
     val cleanableFiles by db.syncedFiles().observeCleanable().collectAsState(initial = emptyList())
     val totalSynced by db.syncedFiles().observeTotalCount().collectAsState(initial = 0)
+    val syncProgress by SyncEngine.progress.collectAsState()
 
     var selectedTab by remember { mutableIntStateOf(0) }
     var showQrScanner by remember { mutableStateOf(false) }
     var showPinDeleteDialog by remember { mutableStateOf(false) }
-    var pendingDeleteUris by remember { mutableStateOf<List<String>>(emptyList()) }
+    var pendingDeleteBatch by remember { mutableStateOf<List<String>>(emptyList()) }
+    var hasMediaPerm by remember { mutableStateOf(MediaScanner.hasMediaPermission(context)) }
+    var boxHealth by remember { mutableStateOf<HealthResponse?>(null) }
+
+    fun requiredMediaPermissions(): Array<String> = buildList {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            add(Manifest.permission.READ_MEDIA_IMAGES)
+            add(Manifest.permission.READ_MEDIA_VIDEO)
+            add(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            add(Manifest.permission.READ_EXTERNAL_STORAGE)
+        }
+    }.toTypedArray()
 
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
-    ) { }
+    ) {
+        hasMediaPerm = MediaScanner.hasMediaPermission(context)
+    }
 
     LaunchedEffect(Unit) {
-        val perms = buildList {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                add(Manifest.permission.READ_MEDIA_IMAGES)
-                add(Manifest.permission.READ_MEDIA_VIDEO)
-                add(Manifest.permission.POST_NOTIFICATIONS)
-            } else {
-                add(Manifest.permission.READ_EXTERNAL_STORAGE)
-            }
-        }.filter {
+        val missing = requiredMediaPermissions().filter {
             ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED
         }
-        if (perms.isNotEmpty()) {
-            permissionLauncher.launch(perms.toTypedArray())
+        if (missing.isNotEmpty()) {
+            permissionLauncher.launch(missing.toTypedArray())
+        }
+    }
+
+    LaunchedEffect(config.host, config.port, selectedTab, syncProgress.isRunning) {
+        if (config.isPaired && selectedTab == 0) {
+            boxHealth = api.health(config.host, config.port).getOrNull()
         }
     }
 
@@ -156,10 +187,13 @@ private fun HomeCloudMobileApp(
     ) { res ->
         if (res.resultCode == Activity.RESULT_OK) {
             scope.launch {
-                db.syncedFiles().deleteByUris(pendingDeleteUris)
-                pendingDeleteUris = emptyList()
-                Toast.makeText(context, "Файлы удалены с телефона", Toast.LENGTH_SHORT).show()
+                val deletedCount = pendingDeleteBatch.size
+                db.syncedFiles().deleteByUris(pendingDeleteBatch)
+                pendingDeleteBatch = emptyList()
+                Toast.makeText(context, "Удалено файлов: $deletedCount", Toast.LENGTH_SHORT).show()
             }
+        } else {
+            pendingDeleteBatch = emptyList()
         }
     }
 
@@ -227,15 +261,17 @@ private fun HomeCloudMobileApp(
             when (selectedTab) {
                 0 -> HomeTab(
                     config = config,
+                    boxHealth = boxHealth,
+                    hasMediaPerm = hasMediaPerm,
+                    cameraEnabled = cameraEnabled,
+                    syncProgress = syncProgress,
                     lastSyncMs = lastSyncMs,
                     lastStatus = lastStatus,
                     totalSynced = totalSynced,
                     cleanableFiles = cleanableFiles,
-                    onSyncNow = {
-                        scope.launch { prefs.updateSyncStatus("Запуск синхронизации...") }
-                        SyncWorker.runNow(context)
-                        Toast.makeText(context, "Синхронизация запущена", Toast.LENGTH_SHORT).show()
-                    },
+                    onRequestMediaPerm = { permissionLauncher.launch(requiredMediaPermissions()) },
+                    onSyncNow = { SyncEngine.startManualSync(context) },
+                    onCancelSync = { SyncEngine.cancelManualSync() },
                     onOpenQr = { showQrScanner = true },
                     onDeleteClick = { showPinDeleteDialog = true }
                 )
@@ -255,13 +291,19 @@ private fun HomeCloudMobileApp(
                 3 -> SettingsTab(
                     config = config,
                     autoSync = autoSync,
-                    onToggleAutoSync = {
+                    onToggleAutoSync = { enabled ->
                         scope.launch {
-                            prefs.setAutoSync(it)
-                            if (it) SyncWorker.scheduleDaily22(context)
+                            prefs.setAutoSync(enabled)
+                            if (enabled) SyncWorker.scheduleDaily22(context)
+                            else SyncWorker.cancelDaily22(context)
                         }
                     },
-                    onSavePhoneName = { scope.launch { prefs.setPhoneName(it) } },
+                    onSavePhoneName = {
+                        scope.launch {
+                            prefs.setPhoneName(it)
+                            Toast.makeText(context, "Имя сохранено", Toast.LENGTH_SHORT).show()
+                        }
+                    },
                     onOpenQr = { showQrScanner = true },
                     onManualPair = { host, port, token ->
                         scope.launch {
@@ -298,18 +340,58 @@ private fun HomeCloudMobileApp(
                                 return@launch
                             }
                             showPinDeleteDialog = false
-                            val uris = cleanableFiles.map { Uri.parse(it.localUri) }
-                            val rawUris = cleanableFiles.map { it.localUri }
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                                pendingDeleteUris = rawUris
-                                val pi = MediaStore.createDeleteRequest(context.contentResolver, uris)
-                                deleteRequestLauncher.launch(IntentSenderRequest.Builder(pi.intentSender).build())
-                            } else {
-                                withContext(Dispatchers.IO) {
-                                    uris.forEach { u -> runCatching { context.contentResolver.delete(u, null, null) } }
+
+                            // Partition SAF vs MediaStore URIs and prune already-deleted Gallery items
+                            val (staleUris, safItems, mediaStoreItems) = withContext(Dispatchers.IO) {
+                                val stale = mutableListOf<String>()
+                                val saf = mutableListOf<SyncedFileEntity>()
+                                val media = mutableListOf<SyncedFileEntity>()
+                                for (entity in cleanableFiles) {
+                                    val u = Uri.parse(entity.localUri)
+                                    if (u.authority == MediaStore.AUTHORITY) {
+                                        if (uriExists(context, u)) media += entity else stale += entity.localUri
+                                    } else {
+                                        saf += entity
+                                    }
                                 }
-                                db.syncedFiles().deleteByUris(rawUris)
-                                Toast.makeText(context, "Удалено: ${uris.size}", Toast.LENGTH_SHORT).show()
+                                Triple(stale, saf, media)
+                            }
+
+                            if (staleUris.isNotEmpty()) {
+                                db.syncedFiles().deleteByUris(staleUris)
+                            }
+
+                            // Delete SAF files directly via DocumentFile
+                            if (safItems.isNotEmpty()) {
+                                val deletedSaf = withContext(Dispatchers.IO) {
+                                    safItems.filter { item ->
+                                        val doc = DocumentFile.fromSingleUri(context, Uri.parse(item.localUri))
+                                        doc == null || !doc.exists() || doc.delete()
+                                    }.map { it.localUri }
+                                }
+                                if (deletedSaf.isNotEmpty()) {
+                                    db.syncedFiles().deleteByUris(deletedSaf)
+                                }
+                            }
+
+                            // Delete MediaStore files in safe batches (max 200 per Binder call)
+                            if (mediaStoreItems.isNotEmpty()) {
+                                val batch = mediaStoreItems.take(200)
+                                val uris = batch.map { Uri.parse(it.localUri) }
+                                val rawUris = batch.map { it.localUri }
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                                    pendingDeleteBatch = rawUris
+                                    val pi = MediaStore.createDeleteRequest(context.contentResolver, uris)
+                                    deleteRequestLauncher.launch(IntentSenderRequest.Builder(pi.intentSender).build())
+                                } else {
+                                    withContext(Dispatchers.IO) {
+                                        uris.forEach { u -> runCatching { context.contentResolver.delete(u, null, null) } }
+                                    }
+                                    db.syncedFiles().deleteByUris(rawUris)
+                                    Toast.makeText(context, "Удалено: ${uris.size}", Toast.LENGTH_SHORT).show()
+                                }
+                            } else {
+                                Toast.makeText(context, "Очистка завершена", Toast.LENGTH_SHORT).show()
                             }
                         },
                         onFailure = {
@@ -325,19 +407,46 @@ private fun HomeCloudMobileApp(
 @Composable
 private fun HomeTab(
     config: BoxConnectionConfig,
+    boxHealth: HealthResponse?,
+    hasMediaPerm: Boolean,
+    cameraEnabled: Boolean,
+    syncProgress: SyncProgress,
     lastSyncMs: Long,
     lastStatus: String,
     totalSynced: Int,
     cleanableFiles: List<SyncedFileEntity>,
+    onRequestMediaPerm: () -> Unit,
     onSyncNow: () -> Unit,
+    onCancelSync: () -> Unit,
     onOpenQr: () -> Unit,
     onDeleteClick: () -> Unit
 ) {
     Column(
-        modifier = Modifier.fillMaxSize().padding(16.dp),
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         Text("HomeCloud Photo", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+
+        if (cameraEnabled && !hasMediaPerm) {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = Color(0xFFFEF3C7))
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Нет доступа к фото и видео камеры",
+                        fontWeight = FontWeight.SemiBold,
+                        color = Color(0xFF92400E)
+                    )
+                    Button(onClick = onRequestMediaPerm, modifier = Modifier.fillMaxWidth()) {
+                        Text("Разрешить доступ к фото и видео")
+                    }
+                }
+            }
+        }
 
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -345,16 +454,55 @@ private fun HomeTab(
                     text = if (config.isPaired) "ТВ-бокс: ${config.host}:${config.port}" else "ТВ-бокс не привязан",
                     fontWeight = FontWeight.SemiBold
                 )
+                if (config.isPaired) {
+                    val boxLine = when {
+                        boxHealth == null -> "Проверка связи с боксом..."
+                        !boxHealth.usbReady -> "Бокс онлайн, но флешка отключена!"
+                        else -> {
+                            val freeGb = boxHealth.freeBytes / (1024.0 * 1024.0 * 1024.0)
+                            "Бокс онлайн • Свободно на флешке: %.1f ГБ (файлов: ${boxHealth.totalFiles})".format(freeGb)
+                        }
+                    }
+                    Text(
+                        text = boxLine,
+                        color = if (boxHealth?.usbReady == true) Color(0xFF15803D) else Color(0xFFB45309),
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
                 Text("Статус: $lastStatus")
                 if (lastSyncMs > 0) {
-                    val fmt = SimpleDateFormat("dd.MM HH:mm", Locale.getDefault()).format(Date(lastSyncMs))
-                    Text("Последняя проверка: $fmt")
+                    val fmt = SimpleDateFormat("dd.MM HH:mm:ss", Locale.getDefault()).format(Date(lastSyncMs))
+                    Text("Обновлено: $fmt", style = MaterialTheme.typography.bodySmall)
                 }
-                Text("Всего подтверждено на флешке: $totalSynced")
+                Text("Подтверждено с этого телефона: $totalSynced")
             }
         }
 
-        if (!config.isPaired) {
+        if (syncProgress.isRunning) {
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Идёт выгрузка на флешку...", fontWeight = FontWeight.SemiBold)
+                    if (syncProgress.total > 0) {
+                        LinearProgressIndicator(
+                            progress = { (syncProgress.processed.toFloat() / syncProgress.total).coerceIn(0f, 1f) },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Text(
+                            "Файл ${syncProgress.processed} из ${syncProgress.total} • Новых: ${syncProgress.uploaded} • Дублей: ${syncProgress.duplicates}",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    } else {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    }
+                    if (syncProgress.currentFile.isNotBlank()) {
+                        Text(syncProgress.currentFile, maxLines = 1, style = MaterialTheme.typography.bodySmall)
+                    }
+                    OutlinedButton(onClick = onCancelSync, modifier = Modifier.fillMaxWidth()) {
+                        Text("Остановить")
+                    }
+                }
+            }
+        } else if (!config.isPaired) {
             Button(onClick = onOpenQr, modifier = Modifier.fillMaxWidth()) {
                 Text("Сканировать QR на экране ТВ")
             }
@@ -369,9 +517,15 @@ private fun HomeTab(
                 val gb = cleanableFiles.sumOf { it.sizeBytes } / (1024.0 * 1024.0 * 1024.0)
                 Text("Очистка телефона (раз в неделю)", fontWeight = FontWeight.SemiBold)
                 Text("Готово к удалению: ${cleanableFiles.size} файлов (%.2f ГБ)".format(gb))
+                if (cleanableFiles.size > 200) {
+                    Text(
+                        "Удаление выполняется безопасными пачками по 200 файлов",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
                 Button(
                     onClick = onDeleteClick,
-                    enabled = cleanableFiles.isNotEmpty() && config.isPaired,
+                    enabled = cleanableFiles.isNotEmpty() && config.isPaired && !syncProgress.isRunning,
                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626)),
                     modifier = Modifier.fillMaxWidth()
                 ) {
@@ -394,10 +548,16 @@ private fun FoldersTab(
     val context = LocalContext.current
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) {
-            context.contentResolver.takePersistableUriPermission(
-                uri,
-                Intent.FLAG_GRANT_READ_URI_PERMISSION
-            )
+            val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(uri, flags)
+            }.onFailure {
+                runCatching {
+                    context.contentResolver.takePersistableUriPermission(
+                        uri, Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    )
+                }
+            }
             val label = DocumentFile.fromTreeUri(context, uri)?.name ?: "Folder"
             onAddFolder(uri, label)
         }
@@ -412,8 +572,8 @@ private fun FoldersTab(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column {
-                    Text("Камера (DCIM/Camera)", fontWeight = FontWeight.SemiBold)
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Камера (DCIM)", fontWeight = FontWeight.SemiBold)
                     Text("Очищается при удалении по PIN", style = MaterialTheme.typography.bodySmall)
                 }
                 Switch(checked = cameraEnabled, onCheckedChange = onToggleCamera)
@@ -457,36 +617,64 @@ private fun CloudBrowserTab(config: BoxConnectionConfig, api: BoxApiClient) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var query by remember { mutableStateOf("") }
+    var selectedPhone by remember { mutableStateOf("") }
+    var phones by remember { mutableStateOf<List<String>>(emptyList()) }
     var files by remember { mutableStateOf<List<CloudFileDto>>(emptyList()) }
     var statusText by remember { mutableStateOf("") }
+    var previewFile by remember { mutableStateOf<CloudFileDto?>(null) }
 
     fun load() {
-        if (!config.isPaired) return
+        if (!config.isPaired) {
+            statusText = "Сначала привяжите ТВ-бокс"
+            return
+        }
         scope.launch {
-            statusText = "Загрузка..."
-            api.listFiles(config, query = query).fold(
+            statusText = "Загрузка списка..."
+            api.listFiles(config, phone = selectedPhone, query = query).fold(
                 onSuccess = {
                     files = it.files
-                    statusText = "Найдено: ${it.total}"
+                    phones = it.phones
+                    statusText = "Файлов на флешке: ${it.total}"
                 },
-                onFailure = { statusText = "ТВ-бокс недоступен (нужен домашний Wi-Fi)" }
+                onFailure = { statusText = "ТВ-бокс недоступен: ${it.message ?: "проверьте Wi-Fi"}" }
             )
         }
     }
 
-    LaunchedEffect(config, query) { load() }
+    LaunchedEffect(config, query, selectedPhone) { load() }
 
     Column(modifier = Modifier.fillMaxSize().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
             OutlinedTextField(
                 value = query,
                 onValueChange = { query = it },
-                label = { Text("Поиск по имени или пути") },
+                label = { Text("Поиск (имя или 2026/12)") },
                 singleLine = true,
                 modifier = Modifier.weight(1f)
             )
-            OutlinedButton(onClick = { load() }) { Text("Обновить") }
+            OutlinedButton(onClick = { load() }) { Text("Обн.") }
         }
+
+        if (phones.isNotEmpty()) {
+            Row(
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                FilterChip(
+                    selected = selectedPhone.isEmpty(),
+                    onClick = { selectedPhone = "" },
+                    label = { Text("Все") }
+                )
+                phones.forEach { p ->
+                    FilterChip(
+                        selected = selectedPhone == p,
+                        onClick = { selectedPhone = p },
+                        label = { Text(p) }
+                    )
+                }
+            }
+        }
+
         if (statusText.isNotBlank()) Text(statusText, style = MaterialTheme.typography.bodySmall)
 
         LazyVerticalGrid(
@@ -496,18 +684,7 @@ private fun CloudBrowserTab(config: BoxConnectionConfig, api: BoxApiClient) {
             modifier = Modifier.fillMaxSize()
         ) {
             items(files, key = { it.id }) { file ->
-                Card(
-                    onClick = {
-                        scope.launch {
-                            val ok = downloadFileToDownloads(context, api, config, file)
-                            Toast.makeText(
-                                context,
-                                if (ok) "Скачано: ${file.fileName}" else "Ошибка скачивания",
-                                Toast.LENGTH_SHORT
-                            ).show()
-                        }
-                    }
-                ) {
+                Card(onClick = { previewFile = file }) {
                     Column {
                         AsyncImage(
                             model = ImageRequest.Builder(context)
@@ -530,6 +707,53 @@ private fun CloudBrowserTab(config: BoxConnectionConfig, api: BoxApiClient) {
             }
         }
     }
+
+    previewFile?.let { file ->
+        val dateStr = SimpleDateFormat("dd.MM.yyyy HH:mm", Locale.getDefault()).format(Date(file.dateTakenMs))
+        val mb = file.sizeBytes / (1024.0 * 1024.0)
+        AlertDialog(
+            onDismissRequest = { previewFile = null },
+            title = { Text(file.fileName, maxLines = 2) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    AsyncImage(
+                        model = ImageRequest.Builder(context)
+                            .data("${config.baseUrl}/api/v1/files/${file.id}/thumb")
+                            .addHeader(ApiHeaders.AUTH_TOKEN, config.authToken)
+                            .build(),
+                        contentDescription = file.fileName,
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier.fillMaxWidth().height(200.dp)
+                    )
+                    Text("Телефон: ${file.phoneName}")
+                    Text("Папка: ${file.sourceFolder}")
+                    Text("Дата: $dateStr")
+                    Text("Размер: %.2f МБ".format(mb))
+                    Text("Путь: ${file.relativePath}", style = MaterialTheme.typography.bodySmall)
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    val target = file
+                    previewFile = null
+                    scope.launch {
+                        Toast.makeText(context, "Скачивание ${target.fileName}...", Toast.LENGTH_SHORT).show()
+                        val ok = downloadFileToDownloads(context, api, config, target)
+                        Toast.makeText(
+                            context,
+                            if (ok) "Сохранено в Загрузки/HomeCloud: ${target.fileName}" else "Ошибка скачивания",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }) {
+                    Text("Скачать на телефон")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { previewFile = null }) { Text("Закрыть") }
+            }
+        )
+    }
 }
 
 @Composable
@@ -541,11 +765,23 @@ private fun SettingsTab(
     onOpenQr: () -> Unit,
     onManualPair: (String, Int, String) -> Unit
 ) {
+    val context = LocalContext.current
     var phoneName by remember(config.phoneName) { mutableStateOf(config.phoneName) }
     var host by remember(config.host) { mutableStateOf(config.host) }
     var token by remember { mutableStateOf("") }
 
-    Column(modifier = Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    val pm = remember { context.getSystemService(Context.POWER_SERVICE) as PowerManager }
+    var ignoringBattery by remember {
+        mutableStateOf(pm.isIgnoringBatteryOptimizations(context.packageName))
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
         Text("Настройки", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
 
         Row(
@@ -553,8 +789,25 @@ private fun SettingsTab(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text("Авто-выгрузка каждый день в 22:00 (Wi-Fi)")
+            Text("Авто-выгрузка каждый день в 22:00 (Wi-Fi)", modifier = Modifier.weight(1f))
             Switch(checked = autoSync, onCheckedChange = onToggleAutoSync)
+        }
+
+        if (!ignoringBattery) {
+            OutlinedButton(
+                onClick = {
+                    runCatching {
+                        val i = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                            data = Uri.parse("package:${context.packageName}")
+                        }
+                        context.startActivity(i)
+                        ignoringBattery = pm.isIgnoringBatteryOptimizations(context.packageName)
+                    }
+                },
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text("Разрешить работу в фоне без экономии заряда")
+            }
         }
 
         OutlinedTextField(
@@ -566,7 +819,7 @@ private fun SettingsTab(
         )
         Button(onClick = { onSavePhoneName(phoneName) }) { Text("Сохранить имя") }
 
-        Spacer(Modifier.height(8.dp))
+        Spacer(Modifier.height(4.dp))
         Button(onClick = onOpenQr, modifier = Modifier.fillMaxWidth()) {
             Text("Привязать по QR-коду")
         }
@@ -587,7 +840,8 @@ private fun SettingsTab(
         )
         OutlinedButton(
             onClick = { onManualPair(host.trim(), ApiHeaders.DEFAULT_PORT, token.trim()) },
-            enabled = host.isNotBlank() && token.isNotBlank()
+            enabled = host.isNotBlank() && token.isNotBlank(),
+            modifier = Modifier.fillMaxWidth()
         ) {
             Text("Подключить вручную")
         }
@@ -629,8 +883,20 @@ private fun PinDeleteDialog(
     )
 }
 
+private fun uriExists(context: Context, uri: Uri): Boolean = try {
+    context.contentResolver.query(
+        uri,
+        arrayOf(MediaStore.MediaColumns._ID),
+        null,
+        null,
+        null
+    )?.use { it.moveToFirst() } == true
+} catch (_: Exception) {
+    false
+}
+
 private suspend fun downloadFileToDownloads(
-    context: android.content.Context,
+    context: Context,
     api: BoxApiClient,
     config: BoxConnectionConfig,
     file: CloudFileDto

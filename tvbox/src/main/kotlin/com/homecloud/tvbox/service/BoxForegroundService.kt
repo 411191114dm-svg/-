@@ -7,8 +7,10 @@ import android.content.Context
 import android.content.Intent
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import com.homecloud.shared.ApiHeaders
 import com.homecloud.tvbox.data.BoxDatabase
@@ -20,6 +22,8 @@ class BoxForegroundService : Service() {
     private var server: BoxHttpServer? = null
     private var nsdManager: NsdManager? = null
     private var registrationListener: NsdManager.RegistrationListener? = null
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -31,6 +35,8 @@ class BoxForegroundService : Service() {
             .setOngoing(true)
             .build()
         startForeground(101, notification)
+
+        acquireLocks()
 
         val db = BoxDatabase.get(this)
         val prefs = BoxPreferences(this)
@@ -44,10 +50,37 @@ class BoxForegroundService : Service() {
     override fun onDestroy() {
         unregisterNsd()
         server?.stop()
+        releaseLocks()
         super.onDestroy()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    @Suppress("DEPRECATION")
+    private fun acquireLocks() {
+        runCatching {
+            val pm = applicationContext.getSystemService(Context.POWER_SERVICE) as PowerManager
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "HomeCloud::BoxWakeLock").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            wifiLock = wm.createWifiLock(mode, "HomeCloud::BoxWifiLock").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        }
+    }
+
+    private fun releaseLocks() {
+        runCatching { if (wakeLock?.isHeld == true) wakeLock?.release() }
+        runCatching { if (wifiLock?.isHeld == true) wifiLock?.release() }
+    }
 
     private fun registerNsd(port: Int) {
         val manager = getSystemService(Context.NSD_SERVICE) as NsdManager

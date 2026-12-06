@@ -109,16 +109,21 @@ private fun TvBoxDashboard(
 
     var pairingToken by remember { mutableStateOf("") }
     var showPinDialog by remember { mutableStateOf(false) }
+    var refreshTick by remember { mutableStateOf(0L) }
 
     LaunchedEffect(Unit) {
         pairingToken = prefs.getOrCreatePairingToken()
+        while (true) {
+            kotlinx.coroutines.delay(5_000L)
+            refreshTick++
+        }
     }
 
-    val usbSpace: UsbSpaceInfo = remember(usbUri, fileCount) {
+    val usbSpace: UsbSpaceInfo = remember(usbUri, fileCount, refreshTick) {
         usbManager.getSpaceInfo(usbUri)
     }
 
-    val localIp = remember { getLocalIpv4Address() ?: "0.0.0.0" }
+    val localIp = remember(refreshTick) { getLocalIpv4Address() ?: "0.0.0.0" }
     val qrBitmap = remember(localIp, pairingToken) {
         if (pairingToken.isBlank()) null
         else generateQrBitmap(

@@ -22,6 +22,7 @@ import com.homecloud.tvbox.data.StoredFileEntity
 import com.homecloud.tvbox.data.TransferLogEntity
 import com.homecloud.tvbox.storage.UsbStorageManager
 import io.ktor.http.ContentType
+import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.serialization.kotlinx.json.json
 import io.ktor.server.application.ApplicationCall
@@ -33,6 +34,7 @@ import io.ktor.server.engine.embeddedServer
 import io.ktor.server.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.server.request.receive
 import io.ktor.server.request.receiveChannel
+import io.ktor.server.response.header
 import io.ktor.server.response.respond
 import io.ktor.server.response.respondBytes
 import io.ktor.server.response.respondOutputStream
@@ -42,6 +44,7 @@ import io.ktor.server.routing.routing
 import io.ktor.utils.io.jvm.javaio.toInputStream
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.UUID
@@ -58,7 +61,10 @@ class BoxHttpServer(
         if (engine != null) return
         engine = embeddedServer(CIO, host = "0.0.0.0", port = port) {
             install(ContentNegotiation) {
-                json()
+                json(Json {
+                    ignoreUnknownKeys = true
+                    encodeDefaults = true
+                })
             }
             routing {
                 get("/api/v1/health") {
@@ -88,15 +94,16 @@ class BoxHttpServer(
                         return@post
                     }
                     val authToken = UUID.randomUUID().toString().replace("-", "")
+                    val cleanName = req.phoneName.trim().ifBlank { "Android" }
                     db.pairedDevices().upsert(
                         PairedDeviceEntity(
                             authToken = authToken,
-                            phoneName = req.phoneName.ifBlank { "Android" }
+                            phoneName = cleanName
                         )
                     )
                     db.transferLogs().insert(
                         TransferLogEntity(
-                            phoneName = req.phoneName,
+                            phoneName = cleanName,
                             message = "Телефон привязан"
                         )
                     )
@@ -120,9 +127,12 @@ class BoxHttpServer(
                 post("/api/v1/files/upload") {
                     val device = call.requireAuth() ?: return@post
                     val headers = call.request.headers
-                    val phoneName = headers[ApiHeaders.PHONE_NAME]?.ifBlank { device.phoneName } ?: device.phoneName
-                    val sourceFolder = headers[ApiHeaders.SOURCE_FOLDER] ?: "Camera"
-                    val fileName = headers[ApiHeaders.FILE_NAME] ?: "file_${System.currentTimeMillis()}"
+                    val phoneName = ApiHeaders.decodeHeader(headers[ApiHeaders.PHONE_NAME])
+                        ?.ifBlank { device.phoneName } ?: device.phoneName
+                    val sourceFolder = ApiHeaders.decodeHeader(headers[ApiHeaders.SOURCE_FOLDER])
+                        ?.ifBlank { "Camera" } ?: "Camera"
+                    val fileName = ApiHeaders.decodeHeader(headers[ApiHeaders.FILE_NAME])
+                        ?.ifBlank { "file_${System.currentTimeMillis()}" } ?: "file_${System.currentTimeMillis()}"
                     val mimeType = headers[ApiHeaders.MIME_TYPE] ?: "application/octet-stream"
                     val dateTakenMs = headers[ApiHeaders.DATE_TAKEN]?.toLongOrNull() ?: System.currentTimeMillis()
                     val expectedSha = headers[ApiHeaders.SHA256].orEmpty()
@@ -131,6 +141,7 @@ class BoxHttpServer(
                         val dup = db.storedFiles().findByHash(expectedSha)
                         if (dup != null) {
                             prefs.incrementDuplicatesSkipped()
+                            db.pairedDevices().updateLastSync(device.authToken, System.currentTimeMillis())
                             call.respond(
                                 UploadResponse(
                                     ok = true,
@@ -171,6 +182,11 @@ class BoxHttpServer(
                         onSuccess = { saved ->
                             val existingAfter = db.storedFiles().findByHash(saved.actualSha256)
                             if (existingAfter != null) {
+                                runCatching {
+                                    androidx.documentfile.provider.DocumentFile
+                                        .fromSingleUri(this@BoxHttpServer.context, Uri.parse(saved.documentUri))
+                                        ?.delete()
+                                }
                                 prefs.incrementDuplicatesSkipped()
                                 call.respond(
                                     UploadResponse(
@@ -198,7 +214,7 @@ class BoxHttpServer(
                                 db.transferLogs().insert(
                                     TransferLogEntity(
                                         phoneName = phoneName,
-                                        message = "Сохранено: $fileName (${saved.sizeBytes / 1024} КБ)"
+                                        message = "Сохранено: $fileName (${(saved.sizeBytes / 1024).coerceAtLeast(1)} КБ)"
                                     )
                                 )
                                 call.respond(
@@ -216,7 +232,7 @@ class BoxHttpServer(
                             db.transferLogs().insert(
                                 TransferLogEntity(
                                     phoneName = phoneName,
-                                    message = msg,
+                                    message = "$fileName: $msg",
                                     isError = true
                                 )
                             )
@@ -252,7 +268,8 @@ class BoxHttpServer(
                     val offset = call.request.queryParameters["offset"]?.toIntOrNull()?.coerceAtLeast(0) ?: 0
                     val items = db.storedFiles().search(phone, query, limit, offset).map { it.toDto() }
                     val total = db.storedFiles().searchCount(phone, query)
-                    call.respond(FileListResponse(files = items, total = total))
+                    val phones = db.storedFiles().getDistinctPhones()
+                    call.respond(FileListResponse(files = items, total = total, phones = phones))
                 }
 
                 get("/api/v1/files/{id}/thumb") {
@@ -282,10 +299,21 @@ class BoxHttpServer(
                         return@get
                     }
                     val uri = Uri.parse(entity.documentUri)
+                    val stream = runCatching {
+                        this@BoxHttpServer.context.contentResolver.openInputStream(uri)
+                    }.getOrNull()
+                    if (stream == null) {
+                        call.respond(
+                            HttpStatusCode.NotFound,
+                            mapOf("error" to "Файл находится на другой (извлечённой) флешке")
+                        )
+                        return@get
+                    }
                     val contentType = runCatching { ContentType.parse(entity.mimeType) }
                         .getOrDefault(ContentType.Application.OctetStream)
+                    call.response.header(HttpHeaders.ContentLength, entity.sizeBytes.toString())
                     call.respondOutputStream(contentType = contentType) {
-                        this@BoxHttpServer.context.contentResolver.openInputStream(uri)?.use { input ->
+                        stream.use { input ->
                             input.copyTo(this)
                         }
                     }

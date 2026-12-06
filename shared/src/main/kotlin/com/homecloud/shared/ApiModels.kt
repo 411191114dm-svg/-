@@ -1,6 +1,8 @@
 package com.homecloud.shared
 
 import kotlinx.serialization.Serializable
+import java.net.URLDecoder
+import java.net.URLEncoder
 
 @Serializable
 data class HealthResponse(
@@ -79,7 +81,8 @@ data class CloudFileDto(
 @Serializable
 data class FileListResponse(
     val files: List<CloudFileDto>,
-    val total: Int
+    val total: Int,
+    val phones: List<String> = emptyList()
 )
 
 object ApiHeaders {
@@ -94,4 +97,12 @@ object ApiHeaders {
     const val NSD_SERVICE_TYPE = "_homecloud._tcp."
     const val NSD_SERVICE_NAME = "HomeCloudBox"
     const val MIN_FREE_BYTES = 100L * 1024L * 1024L // 100 MB safety margin
+
+    fun encodeHeader(value: String): String =
+        URLEncoder.encode(value, "UTF-8")
+
+    fun decodeHeader(value: String?): String? =
+        value?.let {
+            runCatching { URLDecoder.decode(it, "UTF-8") }.getOrDefault(it)
+        }
 }

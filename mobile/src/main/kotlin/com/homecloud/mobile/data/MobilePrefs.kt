@@ -70,6 +70,7 @@ class MobilePrefs(private val context: Context) {
     }
 
     suspend fun getConfig(): BoxConnectionConfig = config.first()
+    suspend fun isAutoSyncEnabled(): Boolean = autoSyncEnabled.first()
     suspend fun isCameraEnabled(): Boolean = cameraEnabled.first()
     suspend fun getCustomFolders(): List<CustomFolderSource> = customFolders.first()
 
@@ -78,6 +79,13 @@ class MobilePrefs(private val context: Context) {
             it[Keys.BOX_HOST] = host
             it[Keys.BOX_PORT] = port
             it[Keys.AUTH_TOKEN] = authToken
+        }
+    }
+
+    suspend fun updateBoxAddress(host: String, port: Int) {
+        context.mobileDataStore.edit {
+            it[Keys.BOX_HOST] = host
+            it[Keys.BOX_PORT] = port
         }
     }
 

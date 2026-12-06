@@ -44,6 +44,7 @@ class UsbStorageManager(private val context: Context) {
         }
     }
 
+    @Synchronized
     fun saveStream(
         treeUriString: String,
         phoneName: String,
@@ -75,7 +76,9 @@ class UsbStorageManager(private val context: Context) {
             ?: return Result.failure(IllegalStateException("Не удалось создать папку на флешке"))
 
         val targetName = resolveUniqueName(monthDir, sanitizeFilename(fileName))
-        val targetDoc = monthDir.createFile(mimeType.ifBlank { "application/octet-stream" }, targetName)
+        // "*/*" prevents ExternalStorageProvider on Android 9 from appending bogus ".bin" to HEIC/MOV
+        val targetDoc = monthDir.createFile("*/*", targetName)
+            ?: monthDir.createFile(mimeType.ifBlank { "application/octet-stream" }, targetName)
             ?: return Result.failure(IllegalStateException("Не удалось создать файл на флешке"))
 
         val digest = MessageDigest.getInstance("SHA-256")
@@ -96,13 +99,19 @@ class UsbStorageManager(private val context: Context) {
                 return Result.failure(IllegalStateException("Не удалось открыть поток записи на флешке"))
             }
 
+            if (totalWritten == 0L) {
+                targetDoc.delete()
+                return Result.failure(IllegalStateException("Получен пустой файл (0 байт)"))
+            }
+
             val actualHash = digest.digest().joinToString("") { "%02x".format(it) }
             if (expectedSha256.isNotBlank() && !actualHash.equals(expectedSha256, ignoreCase = true)) {
                 targetDoc.delete()
                 return Result.failure(IllegalStateException("Ошибка сверки SHA-256"))
             }
 
-            val relPath = "$safePhone/$safeSource/$year/$month/$targetName"
+            val actualName = targetDoc.name ?: targetName
+            val relPath = "$safePhone/$safeSource/$year/$month/$actualName"
             Result.success(
                 SavedFileResult(
                     documentUri = targetDoc.uri.toString(),
@@ -143,8 +152,8 @@ class UsbStorageManager(private val context: Context) {
     }
 
     private fun sanitizeSegment(input: String): String =
-        input.replace(Regex("[^a-zA-Z0-9а-яА-ЯёЁ._-]"), "_").take(40)
+        input.replace(Regex("[^a-zA-Z0-9а-яА-ЯёЁ._ -]"), "_").trim().take(40).ifBlank { "Folder" }
 
     private fun sanitizeFilename(input: String): String =
-        input.replace(Regex("[/\\\\:*?\"<>|]"), "_").ifBlank { "file_${System.currentTimeMillis()}" }
+        input.replace(Regex("[/\\\\:*?\"<>|]"), "_").trim().ifBlank { "file_${System.currentTimeMillis()}" }
 }
